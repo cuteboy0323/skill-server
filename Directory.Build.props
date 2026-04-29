@@ -1,0 +1,59 @@
+<Project>
+  <!-- Metadata -->
+  <PropertyGroup>
+    <Copyright>Copyright © 2025-$([System.DateTime]::Now.Year) Petabridge</Copyright>
+    <Authors>Petabridge</Authors>
+    <Company>Petabridge</Company>
+    <Product>SkillServer</Product>
+    <PackageProjectUrl>https://github.com/netclaw-dev/skill-server</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/netclaw-dev/skill-server</RepositoryUrl>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageTags>agent-skills;ai;skills;skill-server;netclaw</PackageTags>
+  </PropertyGroup>
+  <!-- C# Language Settings -->
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+  <!-- Version Management -->
+  <PropertyGroup>
+    <VersionPrefix>0.2.1</VersionPrefix>
+    <PackageReleaseNotes>**New Features**
+- Add resource file upload support to `POST /skills` — skills can now include arbitrary resource files (e.g. `references/guide.md`, `scripts/setup.sh`) per the AgentSkills.io spec (#52)
+
+**Improvements**
+- Resource upload endpoint now supports any subdirectory per the AgentSkills.io spec — previously restricted to `references/` only; all subdirectories are now accessible with path traversal protection (#53)
+- Fix stream leak on validation failure in resource upload path (#53)</PackageReleaseNotes>
+  </PropertyGroup>
+  <!-- Default: non-packable unless explicitly set -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <!-- Target Framework Definitions -->
+  <PropertyGroup>
+    <NetLibVersion>net10.0</NetLibVersion>
+    <NetTestVersion>net10.0</NetTestVersion>
+  </PropertyGroup>
+  <!-- SourceLink Configuration -->
+  <PropertyGroup>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.SourceLink.GitHub" PrivateAssets="All" />
+  </ItemGroup>
+  <!-- NuGet Package Assets -->
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" />
+    <None Include="$(MSBuildThisFileDirectory)netclaw-icon.png" Pack="true" PackagePath="\" />
+  </ItemGroup>
+  <PropertyGroup>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>netclaw-icon.png</PackageIcon>
+  </PropertyGroup>
+</Project>

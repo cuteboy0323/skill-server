@@ -1,0 +1,481 @@
+// -----------------------------------------------------------------------
+// <copyright file="Endpoints.cs" company="Petabridge, LLC">
+//      Copyright (C) 2026 - 2026 Petabridge, LLC <https://petabridge.com>
+// </copyright>
+// -----------------------------------------------------------------------
+using Microsoft.AspNetCore.Mvc;
+using SkillServer.Data;
+using SkillServer.Models;
+using SkillServer.Services;
+
+namespace SkillServer;
+
+public static class Endpoints
+{
+    public static WebApplication MapSkillServerEndpoints(this WebApplication app)
+    {
+        app.MapDiscoveryEndpoints();
+        app.MapSkillEndpoints();
+        app.MapBlobEndpoints();
+        app.MapApiKeyEndpoints();
+        app.MapHealthEndpoints();
+        return app;
+    }
+
+    private static void MapDiscoveryEndpoints(this WebApplication app)
+    {
+        app.MapGet("/.well-known/agent-skills/index.json", async (
+            IndexGenerator indexGenerator,
+            CancellationToken ct) =>
+        {
+            var index = await indexGenerator.GenerateRfcIndexAsync(ct);
+            return Results.Json(index, SkillServerJsonContext.Default.RfcSkillIndex);
+        });
+    }
+
+    private static void MapSkillEndpoints(this WebApplication app)
+    {
+        var skills = app.MapGroup("/skills");
+
+        skills.MapGet("/", ListSkills);
+        skills.MapGet("/{name}", GetSkill);
+        skills.MapGet("/{name}/latest", GetLatestVersion);
+        skills.MapGet("/{name}/{version}", GetVersion);
+        skills.MapGet("/{name}/{version}/SKILL.md", DownloadSkillMd);
+        skills.MapGet("/{name}/{version}/{*path}", DownloadResource);
+        skills.MapPost("/check-updates", CheckUpdates);
+        skills.MapPost("/", UploadSkill).DisableAntiforgery().AddEndpointFilter<ApiKeyEndpointFilter>();
+        skills.MapDelete("/{name}/{version}", DeleteVersion).AddEndpointFilter<ApiKeyEndpointFilter>();
+    }
+
+    private static void MapHealthEndpoints(this WebApplication app)
+    {
+        app.MapGet("/health", () => Results.Json(
+            new HealthResponse { Status = "healthy", Timestamp = DateTimeOffset.UtcNow },
+            SkillServerJsonContext.Default.HealthResponse));
+    }
+
+    private static async Task<IResult> ListSkills(
+        SkillRepository repository,
+        string? q,
+        int? skip,
+        int? take,
+        CancellationToken ct)
+    {
+        IReadOnlyList<SkillVersionWithMetadata> latestVersions;
+
+        if (!string.IsNullOrWhiteSpace(q))
+            latestVersions = await repository.SearchSkillsAsync(q, skip, take, ct);
+        else
+            latestVersions = await repository.GetAllLatestVersionsWithMetadataAsync(skip, take, ct);
+
+        var summaries = latestVersions.Select(v => new SkillSummary
+        {
+            Name = v.SkillName,
+            Description = v.Description,
+            LatestVersion = v.Version,
+            Category = v.Category,
+            VersionCount = v.VersionCount,
+            CreatedAt = v.SkillCreatedAt,
+            UpdatedAt = v.SkillUpdatedAt
+        }).ToList();
+
+        return Results.Json(summaries, SkillServerJsonContext.Default.IReadOnlyListSkillSummary);
+    }
+
+    private static async Task<IResult> GetSkill(
+        string name,
+        SkillRepository repository,
+        CancellationToken ct)
+    {
+        var skill = await repository.GetSkillByNameAsync(name, ct);
+        if (skill is null)
+            return Results.NotFound(new ErrorResponse { Error = "not_found", Message = $"Skill '{name}' not found." });
+
+        var versions = await repository.GetAllVersionsWithFileCountAsync(skill.Id, ct);
+        var summaries = versions.Select(v => new SkillVersionSummary
+        {
+            Name = skill.Name,
+            Version = v.Version,
+            Description = v.Description,
+            Category = v.Category,
+            Sha256 = v.Sha256,
+            SizeBytes = v.SizeBytes,
+            PublishedAt = v.PublishedAt,
+            IsLatest = v.IsLatest,
+            FileCount = v.FileCount
+        }).ToList();
+
+        return Results.Json(summaries, SkillServerJsonContext.Default.IReadOnlyListSkillVersionSummary);
+    }
+
+    private static async Task<IResult> GetVersion(
+        string name,
+        string version,
+        SkillRepository repository,
+        CancellationToken ct)
+    {
+        var skill = await repository.GetSkillByNameAsync(name, ct);
+        if (skill is null)
+            return Results.NotFound(new ErrorResponse { Error = "not_found", Message = $"Skill '{name}' not found." });
+
+        var skillVersion = await repository.GetVersionAsync(skill.Id, version, ct);
+        if (skillVersion is null)
+            return Results.NotFound(new ErrorResponse { Error = "not_found", Message = $"Version '{version}' not found for skill '{name}'." });
+
+        var files = await repository.GetFilesAsync(skillVersion.Id, ct);
+
+        var summary = new SkillVersionSummary
+        {
+            Name = skill.Name,
+            Version = skillVersion.Version,
+            Description = skillVersion.Description,
+            Category = skillVersion.Category,
+            Sha256 = skillVersion.Sha256,
+            SizeBytes = skillVersion.SizeBytes,
+            PublishedAt = skillVersion.PublishedAt,
+            IsLatest = skillVersion.IsLatest,
+            FileCount = files.Count
+        };
+
+        return Results.Json(summary, SkillServerJsonContext.Default.SkillVersionSummary);
+    }
+
+    private static async Task<IResult> DownloadSkillMd(
+        string name,
+        string version,
+        SkillRepository repository,
+        BlobStorage blobStorage,
+        CancellationToken ct)
+    {
+        var skill = await repository.GetSkillByNameAsync(name, ct);
+        if (skill is null)
+            return Results.NotFound();
+
+        var skillVersion = await repository.GetVersionAsync(skill.Id, version, ct);
+        if (skillVersion is null)
+            return Results.NotFound();
+
+        var stream = blobStorage.GetBlob(skillVersion.Sha256);
+        if (stream is null)
+            return Results.NotFound();
+
+        return Results.File(stream, "text/markdown", "SKILL.md");
+    }
+
+    private static async Task<IResult> DownloadResource(
+        string name,
+        string version,
+        string path,
+        SkillRepository repository,
+        BlobStorage blobStorage,
+        CancellationToken ct)
+    {
+        var skill = await repository.GetSkillByNameAsync(name, ct);
+        if (skill is null)
+            return Results.NotFound();
+
+        var skillVersion = await repository.GetVersionAsync(skill.Id, version, ct);
+        if (skillVersion is null)
+            return Results.NotFound();
+
+        var files = await repository.GetFilesAsync(skillVersion.Id, ct);
+        var file = files.FirstOrDefault(f => f.RelativePath.Equals(path, StringComparison.OrdinalIgnoreCase));
+        if (file is null)
+            return Results.NotFound();
+
+        var stream = blobStorage.GetBlob(file.Sha256);
+        if (stream is null)
+            return Results.NotFound();
+
+        return Results.File(stream, GetContentType(path));
+    }
+
+    private static async Task<IResult> UploadSkill(
+        [FromForm] IFormFile file,
+        [FromForm] string name,
+        [FromForm] string version,
+        [FromForm] string? category,
+        HttpRequest request,
+        SkillUploadService uploadService,
+        IConfiguration configuration,
+        CancellationToken ct)
+    {
+        if (!SkillName.TryCreate(name, out var skillName))
+        {
+            return Results.BadRequest(new ErrorResponse
+            {
+                Error = "invalid_name",
+                Message = "Invalid skill name. Must be 1-64 lowercase alphanumeric characters and hyphens."
+            });
+        }
+
+        if (!SkillVersionString.TryCreate(version, out var skillVersion))
+        {
+            return Results.BadRequest(new ErrorResponse
+            {
+                Error = "invalid_version",
+                Message = "Invalid version string."
+            });
+        }
+
+        if (file.FileName != "SKILL.md" && !file.FileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+        {
+            return Results.BadRequest(new ErrorResponse
+            {
+                Error = "invalid_file",
+                Message = "File must be SKILL.md or a markdown file."
+            });
+        }
+
+        var resourceFiles = request.Form.Files.GetFiles("resources");
+        var resources = new List<(ResourcePath Path, Stream Content)>();
+        try
+        {
+            foreach (var resourceFile in resourceFiles)
+            {
+                if (!ResourcePath.TryCreate(resourceFile.FileName, out var resourcePath))
+                {
+                    return Results.BadRequest(new ErrorResponse
+                    {
+                        Error = "invalid_resource_path",
+                        Message = $"Invalid resource path: '{resourceFile.FileName}'. Must be a relative path in a subdirectory with no path traversal."
+                    });
+                }
+
+                resources.Add((resourcePath.Value, resourceFile.OpenReadStream()));
+            }
+
+            await using var stream = file.OpenReadStream();
+            var result = await uploadService.UploadSkillWithResourcesAsync(
+                skillName.Value, skillVersion.Value, stream, resources, category, ct);
+
+            return HandleUploadResult(result, configuration);
+        }
+        finally
+        {
+            foreach (var (_, content) in resources)
+                await content.DisposeAsync();
+        }
+    }
+
+    private static IResult HandleUploadResult(SkillUploadResult result, IConfiguration configuration)
+    {
+        if (!result.Success)
+        {
+            if (result.IsDuplicateVersion)
+            {
+                return Results.Conflict(new ErrorResponse
+                {
+                    Error = "duplicate_version",
+                    Message = result.Error ?? "Version already exists."
+                });
+            }
+
+            return Results.BadRequest(new ErrorResponse
+            {
+                Error = "upload_failed",
+                Message = result.Error ?? "Upload failed."
+            });
+        }
+
+        var baseUrl = configuration["SkillServer:BaseUrl"]?.TrimEnd('/') ?? "http://localhost:8080";
+
+        return Results.Created(
+            $"/skills/{result.Name}/{result.Version}",
+            new SkillUploadResponse
+            {
+                Name = result.Name!.Value.Value,
+                Version = result.Version!.Value.Value,
+                Sha256 = result.Digest!.Value.Value,
+                Url = $"{baseUrl}/skills/{result.Name}/{result.Version}/SKILL.md"
+            });
+    }
+
+    private static async Task<IResult> DeleteVersion(
+        string name,
+        string version,
+        SkillRepository repository,
+        CancellationToken ct)
+    {
+        var skill = await repository.GetSkillByNameAsync(name, ct);
+        if (skill is null)
+            return Results.NotFound(new ErrorResponse { Error = "not_found", Message = $"Skill '{name}' not found." });
+
+        var deleted = await repository.DeleteVersionAsync(skill.Id, version, ct);
+        if (!deleted)
+            return Results.NotFound(new ErrorResponse { Error = "not_found", Message = $"Version '{version}' not found." });
+
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> GetLatestVersion(
+        string name,
+        SkillRepository repository,
+        CancellationToken ct)
+    {
+        var latest = await repository.GetLatestVersionByNameAsync(name, ct);
+        if (latest is null)
+            return Results.NotFound(new ErrorResponse { Error = "not_found", Message = $"Skill '{name}' not found." });
+
+        var summary = new SkillVersionSummary
+        {
+            Name = name,
+            Version = latest.Version,
+            Description = latest.Description,
+            Category = latest.Category,
+            Sha256 = latest.Sha256,
+            SizeBytes = latest.SizeBytes,
+            PublishedAt = latest.PublishedAt,
+            IsLatest = latest.IsLatest,
+            FileCount = latest.FileCount
+        };
+
+        return Results.Json(summary, SkillServerJsonContext.Default.SkillVersionSummary);
+    }
+
+    private static async Task<IResult> CheckUpdates(
+        IReadOnlyList<CheckUpdateRequestItem> request,
+        SkillRepository repository,
+        CancellationToken ct)
+    {
+        if (request.Count == 0)
+            return Results.Json(Array.Empty<CheckUpdateResponseItem>(),
+                SkillServerJsonContext.Default.IReadOnlyListCheckUpdateResponseItem);
+
+        if (request.Count > 100)
+            return Results.BadRequest(new ErrorResponse
+                { Error = "too_many_items", Message = "Maximum 100 items per request." });
+
+        var latestVersions = await repository.CheckUpdatesAsync(
+            request.Select(r => (r.Name, r.Version)).ToList(), ct);
+
+        var lookup = latestVersions.ToDictionary(v => v.Name, v => v, StringComparer.OrdinalIgnoreCase);
+
+        var results = request.Select(r =>
+        {
+            if (!lookup.TryGetValue(r.Name, out var latest))
+            {
+                return new CheckUpdateResponseItem
+                {
+                    Name = r.Name,
+                    CurrentVersion = r.Version,
+                    LatestVersion = r.Version,
+                    LatestDigest = "",
+                    LatestPublishedAt = DateTimeOffset.MinValue,
+                    HasUpdate = false
+                };
+            }
+
+            return new CheckUpdateResponseItem
+            {
+                Name = r.Name,
+                CurrentVersion = r.Version,
+                LatestVersion = latest.LatestVersion,
+                LatestDigest = latest.LatestDigest,
+                LatestPublishedAt = latest.LatestPublishedAt,
+                HasUpdate = !string.Equals(r.Version, latest.LatestVersion, StringComparison.OrdinalIgnoreCase)
+            };
+        }).ToList();
+
+        return Results.Json(results, SkillServerJsonContext.Default.IReadOnlyListCheckUpdateResponseItem);
+    }
+
+    private static void MapApiKeyEndpoints(this WebApplication app)
+    {
+        var keys = app.MapGroup("/api-keys")
+            .AddEndpointFilter<ApiKeyEndpointFilter>();
+
+        keys.MapPost("/", CreateApiKey);
+        keys.MapGet("/", ListApiKeys);
+        keys.MapDelete("/{id:long}", DeleteApiKey);
+    }
+
+    private static async Task<IResult> CreateApiKey(
+        CreateApiKeyRequest request,
+        ApiKeyService apiKeyService,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.Label))
+        {
+            return Results.BadRequest(new ErrorResponse
+            {
+                Error = "invalid_label",
+                Message = "API key label is required."
+            });
+        }
+
+        var (rawKey, storedKey) = await apiKeyService.CreateKeyAsync(
+            request.Label, request.ExpiresAt, ct);
+
+        return Results.Created($"/api-keys/{storedKey.Id}", new CreateApiKeyResponse
+        {
+            Id = storedKey.Id,
+            Label = storedKey.Label,
+            Key = rawKey,
+            CreatedAt = storedKey.CreatedAt,
+            ExpiresAt = storedKey.ExpiresAt
+        });
+    }
+
+    private static async Task<IResult> ListApiKeys(
+        ApiKeyService apiKeyService,
+        CancellationToken ct)
+    {
+        var keys = await apiKeyService.ListKeysAsync(ct);
+        var summaries = keys.Select(k => new ApiKeySummary
+        {
+            Id = k.Id,
+            Label = k.Label,
+            CreatedAt = k.CreatedAt,
+            ExpiresAt = k.ExpiresAt
+        }).ToList();
+
+        return Results.Json(summaries, SkillServerJsonContext.Default.IReadOnlyListApiKeySummary);
+    }
+
+    private static async Task<IResult> DeleteApiKey(
+        long id,
+        ApiKeyService apiKeyService,
+        CancellationToken ct)
+    {
+        var deleted = await apiKeyService.DeleteKeyAsync(id, ct);
+        if (!deleted)
+        {
+            return Results.BadRequest(new ErrorResponse
+            {
+                Error = "delete_failed",
+                Message = "Cannot delete key. It may not exist or it may be the last remaining key."
+            });
+        }
+
+        return Results.NoContent();
+    }
+
+    private static void MapBlobEndpoints(this WebApplication app)
+    {
+        app.MapGet("/blobs/sha256/{digest}", (
+            string digest,
+            BlobStorage blobStorage) =>
+        {
+            var stream = blobStorage.GetBlob(digest);
+            if (stream is null)
+                return Results.NotFound();
+
+            return Results.File(stream, "application/octet-stream");
+        });
+    }
+
+    private static string GetContentType(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    {
+        ".md" => "text/markdown",
+        ".json" => "application/json",
+        ".yaml" or ".yml" => "application/x-yaml",
+        ".py" => "text/x-python",
+        ".sh" => "application/x-sh",
+        ".js" => "application/javascript",
+        ".ts" => "application/typescript",
+        ".txt" => "text/plain",
+        _ => "application/octet-stream"
+    };
+}
