@@ -38,7 +38,7 @@ jobs:
         global-json-file: "./global.json"
 
     - name: "Login to GitHub Container Registry"
-      uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
+      uses: docker/login-action@371161bbe7024a29a25c5e19bfcbc0804fe9ad2c
       with:
         registry: ${{ env.REGISTRY }}
         username: ${{ github.actor }}
@@ -61,7 +61,7 @@ jobs:
 
     steps:
     - name: "Login to GitHub Container Registry"
-      uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
+      uses: docker/login-action@371161bbe7024a29a25c5e19bfcbc0804fe9ad2c
       with:
         registry: ${{ env.REGISTRY }}
         username: ${{ github.actor }}
